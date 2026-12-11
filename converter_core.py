@@ -29,6 +29,7 @@ PHOTO_COPY_EXTENSIONS = {".jpg", ".jpeg", ".png", ".gif", ".webp"}
 PHOTO_CONVERT_EXTENSIONS = {".bmp", ".tif", ".tiff", ".tga", ".pcx"}
 IGNORED_EXTENSIONS = {".bup", ".ifo", ".dwz", ".ini", ".db", ".txt", ".nfo", ".cue", ".bin"}
 IGNORED_TOP_DIRS = {"Converted", "__pycache__", ".git", ".venv", "venv"}
+VCD_METADATA_DIRS = {"EXT", "VCD", "CDI"}
 
 HARMLESS_LOG_PREFIXES = (
     "libdvdread:",
@@ -238,17 +239,41 @@ def detect_interlaced(ffmpeg: str, input_args: list[str], video_stream: dict, du
     return False
 
 
-def build_video_filter(interlaced: bool, deinterlace: str, square_dims: tuple[int, int] | None) -> str:
+def build_video_filter(
+    interlaced: bool,
+    deinterlace: str,
+    square_dims: tuple[int, int] | None,
+    force_fps: str | None = None,
+) -> str:
     filters: list[str] = []
     if interlaced and deinterlace != "off":
         mode = "send_field" if deinterlace == "double" else "send_frame"
         filters.append(f"bwdif=mode={mode}:parity=auto:deint=all")
+    elif force_fps:
+        filters.append(f"fps={force_fps}")
     if square_dims:
         tw, th = square_dims
         filters.append(f"scale={tw}:{th}:flags=lanczos,setsar=1")
     else:
         filters.append("setsar=1")
     return ",".join(filters)
+
+
+def find_first_mpeg_pack(path: Path) -> int | None:
+    """Scan a binary/MPEG file for the first MPEG-PS pack header (00 00 01 ba)."""
+    with open(path, "rb") as f:
+        offset = 0
+        overlap = b""
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                return None
+            buf = overlap + chunk
+            idx = buf.find(b"\x00\x00\x01\xba")
+            if idx != -1:
+                return max(0, offset - len(overlap) + idx)
+            offset += len(chunk)
+            overlap = buf[-3:]
 
 
 def get_mp4_duration(ffprobe: str, path: Path) -> float | None:
@@ -488,20 +513,32 @@ def scan_workspace(
                     continue
 
                 rel_parent = root_path.relative_to(cd_dir)
+                parent_parts_upper = {part.upper() for part in rel_parent.parts}
                 if ext in VIDEO_EXTENSIONS:
+                    if ext == ".dat" and (
+                        parent_parts_upper & VCD_METADATA_DIRS
+                        or fname.upper() == "SCANDATA.DAT"
+                        or ("SEGMENT" in parent_parts_upper and src.stat().st_size < 1024 * 1024)
+                    ):
+                        continue
                     if rel_parent.name.upper() == "MPEGAV":
                         out_dir = out_root / cd_dir.name / rel_parent.parent
                     else:
                         out_dir = out_root / cd_dir.name / rel_parent
                     out_file = out_dir / f"{src.stem}.mp4"
                     summary.loose_videos += 1
+                    input_args = (
+                        ["-fflags", "+genpts+discardcorrupt", "-i", str(src)]
+                        if ext in {".dat", ".mpg", ".mpeg", ".vob"}
+                        else ["-i", str(src)]
+                    )
                     all_items.append(
                         WorkItem(
                             item_id=next_id(),
                             kind="video",
                             cd_name=cd_dir.name,
                             label=str(src.relative_to(cd_dir)),
-                            input_args=["-i", str(src)],
+                            input_args=input_args,
                             output_path=out_file,
                             src_path=src,
                         )
@@ -717,7 +754,32 @@ def process_video_item(
                 results.extend(_recover_dvd_tail(ffmpeg, ffprobe, item, existing_dur, src_dur, config, threads_per_job, cancel_event, log_cb, event_cb))
         return results
 
-    info = ffprobe_json(ffprobe, item.input_args)
+    extra_warnings: list[str] = []
+    active_input_args = list(item.input_args)
+    info = ffprobe_json(ffprobe, active_input_args)
+    if not info and item.src_path is not None and item.src_path.suffix.lower() in {".dat", ".mpg", ".mpeg", ".vob"}:
+        if item.src_path.stat().st_size >= 65536:
+            first_pack = find_first_mpeg_pack(item.src_path)
+            if first_pack is None:
+                msg = "corrupt/empty file (0 valid MPEG packs found)"
+                if log_cb:
+                    log_cb(f"  [ERROR] {item.label}: {msg}")
+                emit("error", 0.0, detail="Empty/zeroed file")
+                return [TaskResult(item.cd_name, item.label, "ERROR", msg)]
+            if first_pack > 0:
+                skipped_mb = first_pack / (1024 * 1024)
+                active_input_args = [
+                    "-fflags", "+genpts+discardcorrupt",
+                    "-f", "mpeg",
+                    "-i", f"subfile,,start,{first_pack},,{':'}{item.src_path}",
+                ]
+                info = ffprobe_json(ffprobe, active_input_args)
+                if info:
+                    msg = f"skipped {skipped_mb:.1f} MB damaged/zeroed prefix"
+                    extra_warnings.append(msg)
+                    if log_cb:
+                        log_cb(f"  [RECOVER] {item.label}: {msg}")
+
     if not info:
         if log_cb:
             log_cb(f"  [ERROR] Unreadable or corrupt video source: {item.label}")
@@ -735,15 +797,22 @@ def process_video_item(
 
     vstream = video_streams[0]
     src_duration = float(info.get("format", {}).get("duration") or 0.0)
-    if src_duration < 1.0:
+    src_size = item.src_path.stat().st_size if (item.src_path and item.src_path.is_file()) else 0
+    if (0.0 < src_duration < 1.0) or (src_duration == 0.0 and item.src_path is not None and src_size < 1024 * 1024):
         if log_cb:
             log_cb(f"  [SKIP] Ignoring tiny/menu clip ({src_duration:.1f}s): {item.label}")
         emit("skip", 1.0, detail="Short menu clip")
         return [TaskResult(item.cd_name, item.label, "SKIP", f"short clip {src_duration:.1f}s")]
 
-    interlaced = detect_interlaced(ffmpeg, item.input_args, vstream, src_duration)
+    interlaced = detect_interlaced(ffmpeg, active_input_args, vstream, src_duration)
     square_dims = compute_square_dimensions(vstream)
-    vf = build_video_filter(interlaced, config.deinterlace, square_dims)
+    force_fps = None
+    if not interlaced and vstream.get("codec_name") == "mpeg1video":
+        r_fps = parse_ratio(vstream.get("r_frame_rate"))
+        a_fps = parse_ratio(vstream.get("avg_frame_rate"))
+        if r_fps and a_fps and r_fps > 40.0 and 23.0 <= a_fps <= 31.0:
+            force_fps = "25" if abs(a_fps - 25.0) < 1.0 else "30000/1001"
+    vf = build_video_filter(interlaced, config.deinterlace, square_dims, force_fps=force_fps)
 
     item.output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = item.output_path.with_suffix(".tmp.mp4")
@@ -756,7 +825,7 @@ def process_video_item(
         ffmpeg, "-y", "-hide_banner", "-loglevel", "warning",
         "-progress", "pipe:1", "-nostats",
         "-threads", str(threads_per_job),
-        *item.input_args,
+        *active_input_args,
         "-map", "0:v:0",
     ]
     if audio_streams:
@@ -793,7 +862,7 @@ def process_video_item(
         lambda frac, spd: emit("running", frac, spd, f"{frac*100:.0f}% ({spd or '...'})"),
     )
     elapsed = time.time() - t0
-    warnings = filter_ffmpeg_warnings(stderr_out)
+    warnings = extra_warnings + filter_ffmpeg_warnings(stderr_out)
 
     if cancel_event.is_set():
         if tmp_path.exists():
@@ -814,19 +883,20 @@ def process_video_item(
 
     tmp_path.replace(item.output_path)
     size_mb = item.output_path.stat().st_size / (1024 * 1024)
-    dur_diff = abs(out_dur - src_duration)
-    dur_tol = max(3.0, src_duration * 0.02)
+    if src_duration > 0.0:
+        dur_diff = abs(out_dur - src_duration)
+        dur_tol = max(3.0, src_duration * 0.02)
 
-    if dur_diff > dur_tol:
-        msg = f"duration mismatch: source={src_duration:.1f}s vs output={out_dur:.1f}s"
-        warnings.insert(0, msg)
-        if log_cb:
-            log_cb(f"  [WARN] {item.output_path.name} ({size_mb:.1f} MB in {elapsed:.1f}s) - {msg}")
-        emit("warn", 1.0, detail=f"{size_mb:.1f} MB • Duration mismatch")
-        results = [TaskResult(item.cd_name, item.output_path.name, "WARN", f"{size_mb:.1f} MB, {out_dur:.1f}s", warnings, output_path=item.output_path)]
-        if item.dvd_vts_dir is not None and out_dur < src_duration - dur_tol:
-            results.extend(_recover_dvd_tail(ffmpeg, ffprobe, item, out_dur, src_duration, config, threads_per_job, cancel_event, log_cb, event_cb))
-        return results
+        if dur_diff > dur_tol:
+            msg = f"duration mismatch: source={src_duration:.1f}s vs output={out_dur:.1f}s"
+            warnings.insert(0, msg)
+            if log_cb:
+                log_cb(f"  [WARN] {item.output_path.name} ({size_mb:.1f} MB in {elapsed:.1f}s) - {msg}")
+            emit("warn", 1.0, detail=f"{size_mb:.1f} MB • Duration mismatch")
+            results = [TaskResult(item.cd_name, item.output_path.name, "WARN", f"{size_mb:.1f} MB, {out_dur:.1f}s", warnings, output_path=item.output_path)]
+            if item.dvd_vts_dir is not None and out_dur < src_duration - dur_tol:
+                results.extend(_recover_dvd_tail(ffmpeg, ffprobe, item, out_dur, src_duration, config, threads_per_job, cancel_event, log_cb, event_cb))
+            return results
 
     if warnings:
         if log_cb:
